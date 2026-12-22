@@ -5,7 +5,7 @@
 //| ALTO RIESGO: probar solo en Strategy Tester y en cuenta demo.     |
 //+------------------------------------------------------------------+
 #property copyright "Uso personal"
-#property version   "1.10"
+#property version   "1.30"
 
 #include <Trade/Trade.mqh>
 
@@ -44,9 +44,25 @@ input double          InpMult4       = 5.36;         // Nivel 4: x lote inicial 
 input double          InpAtrSalida   = 0.10;         // Salida: precio medio + ATR x [VIDEO]
 input double          InpStopCesta   = 40.0;         // Stop de cesta, % del balance [VIDEO: 40 USDJPY, 30 Nasdaq]
 
+input int             InpNivelesMax  = 4;            // Niveles maximos, 1 a 4 [VIDEO: 4]
+input double          InpStopAtr     = 0.0;          // Stop a N ATR tras el ultimo nivel (0 = no) [MEJORA]
+input bool            InpEsperarTrasStop = false;    // Tras un stop, esperar a que el RSI salga de la zona [MEJORA]
+
+// Se miden sobre la equity de TODA la cuenta, pero solo se cierran las
+// posiciones que gestiona este robot. Usa valores por debajo del limite real:
+// un hueco de precio puede superarlos. El dia cambia a las 00:00 del servidor.
+// Para reactivar tras la perdida total: F3 en MT5 y borrar las variables MRA_.
+input group "Limites de cuenta (fondeo)"
+input double          InpPerdidaDiaria = 0.0;        // Perdida diaria maxima en dinero (0 = no)
+input double          InpPerdidaTotal  = 0.0;        // Perdida total maxima en dinero (0 = no)
+input double          InpCapitalInicial = 0.0;       // Capital inicial; 0 = medir desde el maximo de equity
+
 input group "Lote"
 input double          InpLotePor10k  = 0.01;         // Lote inicial por cada 10.000 de balance [SUPUESTO]
 input bool            InpLoteFijo    = false;        // true = usar siempre el valor anterior como lote fijo
+// Riesgo > 0 sustituye a los dos valores anteriores y exige InpStopAtr > 0.
+// Solo modo automatico; en semiautomatico manda el lote que abras tu.
+input double          InpRiesgoPct   = 0.0;          // % del balance que pierde la cesta si salta su stop (0 = no) [MEJORA]
 input long            InpMagic       = 36900101;     // Numero magico
 
 struct Cesta
@@ -60,7 +76,6 @@ struct Cesta
    bool   baseManual;   // la mas antigua la abrio el usuario
   };
 
-const int NIVELES_MAX  = 4;
 const int PAUSA_SEG    = 5;
 
 CTrade   g_trade;
@@ -69,6 +84,89 @@ int      g_atr = INVALID_HANDLE;
 datetime g_ultimaVela = 0;
 datetime g_ultimoIntento[2];
 bool     g_cerrando[2];
+bool     g_espera[2];
+datetime g_diaBloqueado = 0;
+bool     g_totalBloqueado = false;
+
+//+------------------------------------------------------------------+
+string Clave(const string nombre)
+  {
+   return("MRA_" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + "_" + nombre);
+  }
+
+//+------------------------------------------------------------------+
+double BalanceInicioDia(const datetime hoy)
+  {
+   double resultado = 0.0;
+   if(HistorySelect(hoy, TimeCurrent()))
+      for(int i = HistoryDealsTotal() - 1; i >= 0; i--)
+        {
+         const ulong deal = HistoryDealGetTicket(i);
+         const long  tipo = HistoryDealGetInteger(deal, DEAL_TYPE);
+         if(tipo != DEAL_TYPE_BUY && tipo != DEAL_TYPE_SELL)
+            continue;
+         resultado += HistoryDealGetDouble(deal, DEAL_PROFIT) + HistoryDealGetDouble(deal, DEAL_SWAP)
+                      + HistoryDealGetDouble(deal, DEAL_COMMISSION);
+        }
+   return(AccountInfoDouble(ACCOUNT_BALANCE) - resultado);
+  }
+
+//+------------------------------------------------------------------+
+void CerrarTodo(const string motivo)
+  {
+   Print("LIMITE DE CUENTA: ", motivo, ". Equity ", AccountInfoDouble(ACCOUNT_EQUITY));
+   g_cerrando[0] = true;
+   g_cerrando[1] = true;
+  }
+
+//+------------------------------------------------------------------+
+//| true = no se permite abrir nada. Las referencias se guardan en    |
+//| variables globales para sobrevivir a un reinicio.                 |
+//+------------------------------------------------------------------+
+bool LimiteAlcanzado()
+  {
+   const double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   const datetime hoy = TimeCurrent() - TimeCurrent() % 86400;
+
+   if(InpPerdidaTotal > 0.0)
+     {
+      double referencia = InpCapitalInicial;
+      if(InpCapitalInicial <= 0.0)
+        {
+         referencia = GlobalVariableGet(Clave("max"));
+         if(equity > referencia)
+           {
+            referencia = equity;
+            GlobalVariableSet(Clave("max"), equity);
+           }
+        }
+      if(!g_totalBloqueado
+         && (GlobalVariableGet(Clave("total")) > 0.0 || equity <= referencia - InpPerdidaTotal))
+        {
+         g_totalBloqueado = true;
+         GlobalVariableSet(Clave("total"), 1.0);
+         CerrarTodo("perdida total");
+        }
+     }
+
+   if(InpPerdidaDiaria > 0.0)
+     {
+      if(GlobalVariableGet(Clave("dia")) != (double)hoy)
+        {
+         GlobalVariableSet(Clave("ref"), MathMax(BalanceInicioDia(hoy), equity));
+         GlobalVariableSet(Clave("dia"), (double)hoy);
+        }
+      if(g_diaBloqueado != hoy
+         && (GlobalVariableGet(Clave("bloq")) == (double)hoy
+             || equity <= GlobalVariableGet(Clave("ref")) - InpPerdidaDiaria))
+        {
+         g_diaBloqueado = hoy;
+         GlobalVariableSet(Clave("bloq"), (double)hoy);
+         CerrarTodo("perdida diaria");
+        }
+     }
+   return(g_totalBloqueado || g_diaBloqueado == hoy);
+  }
 
 //+------------------------------------------------------------------+
 double Multiplicador(const int nivel)
@@ -96,6 +194,31 @@ double LoteNivel(const int nivel, const double loteManual = 0.0)
    base = MathMax(base, minimo);
    double lote = MathRound(base * Multiplicador(nivel) / paso + 0.0000001) * paso;
    return(NormalizeDouble(MathMin(MathMax(lote, minimo), maximo), 8));
+  }
+
+//+------------------------------------------------------------------+
+//| Lote inicial para que la cesta completa pierda ~InpRiesgoPct %    |
+//| en su stop por ATR. Devuelve 0 si no se puede calcular.           |
+//+------------------------------------------------------------------+
+double LoteRiesgo(const double atr)
+  {
+   double distancia = 0.0; // perdida en precio por cada lote inicial
+   for(int nivel = 1; nivel <= InpNivelesMax; nivel++)
+      distancia += Multiplicador(nivel) * atr
+                   * ((InpNivelesMax - nivel) * InpAtrDistancia + InpStopAtr);
+   const double precio = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double porAtr = 0.0;
+   if(!OrderCalcProfit(ORDER_TYPE_BUY, _Symbol, 1.0, precio, precio - atr, porAtr) || porAtr >= 0.0)
+      return(0.0);
+   const double perdidaPorLote = -porAtr * distancia / atr;
+   const double dinero = AccountInfoDouble(ACCOUNT_BALANCE) * InpRiesgoPct / 100.0;
+   const double paso   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   const double minimo = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   const double lote   = MathFloor(dinero / perdidaPorLote / paso + 0.0000001) * paso;
+   if(lote >= minimo)
+      return(lote);
+   Print("AVISO: el lote minimo supera el riesgo pedido. Perdida estimada: ", minimo * perdidaPorLote);
+   return(minimo);
   }
 
 //+------------------------------------------------------------------+
@@ -176,7 +299,7 @@ void AbrirNivel(const ENUM_POSITION_TYPE tipo, const int nivel, const double lot
   }
 
 //+------------------------------------------------------------------+
-void Gestionar(const ENUM_POSITION_TYPE tipo, const bool senal, const double atr)
+void Gestionar(const ENUM_POSITION_TYPE tipo, const bool senal, const double atr, const bool bloqueado = false)
   {
    const int  lado   = (int)tipo;
    const bool compra = (tipo == POSITION_TYPE_BUY);
@@ -186,28 +309,41 @@ void Gestionar(const ENUM_POSITION_TYPE tipo, const bool senal, const double atr
    if(c.niveles == 0)
      {
       g_cerrando[lado] = false;
-      if(senal)
-         AbrirNivel(tipo, 1);
+      if(senal && !bloqueado && !g_espera[lado])
+        {
+         const double lote = (InpRiesgoPct > 0.0) ? LoteRiesgo(atr) : 0.0;
+         if(InpRiesgoPct <= 0.0 || lote > 0.0)
+            AbrirNivel(tipo, 1, lote);
+         else
+            Print("No se pudo calcular el lote por riesgo; no se abre");
+        }
       return;
      }
 
    const double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    const double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
 
-   const bool stop = (c.flotante <= -AccountInfoDouble(ACCOUNT_BALANCE) * InpStopCesta / 100.0);
+   const bool lejosStop = InpStopAtr > 0.0 && c.niveles >= InpNivelesMax
+                          && (compra ? bid <= c.ultimoPrecio - InpStopAtr * atr
+                                     : ask >= c.ultimoPrecio + InpStopAtr * atr);
+   const bool stop = lejosStop
+                     || (c.flotante <= -AccountInfoDouble(ACCOUNT_BALANCE) * InpStopCesta / 100.0);
    const bool objetivo = compra ? (bid >= c.precioMedio + InpAtrSalida * atr)
                                 : (ask <= c.precioMedio - InpAtrSalida * atr);
    // Un cierre a medias se termina aunque el precio cambie.
    if(g_cerrando[lado] || stop || objetivo)
      {
       if(stop && !g_cerrando[lado])
+        {
          Print("Stop de cesta alcanzado: ", c.flotante);
+         g_espera[lado] = InpEsperarTrasStop;
+        }
       g_cerrando[lado] = true;
       CerrarCesta(tipo);
       return;
      }
 
-   if(c.niveles >= NIVELES_MAX)
+   if(bloqueado || c.niveles >= InpNivelesMax)
       return;
    // Si cerraste tu operacion original, no se amplia la cesta: solo se gestiona la salida.
    if(InpModo == SEMIAUTOMATICO && !c.baseManual)
@@ -215,7 +351,7 @@ void Gestionar(const ENUM_POSITION_TYPE tipo, const bool senal, const double atr
    const bool lejos = compra ? (ask <= c.ultimoPrecio - InpAtrDistancia * atr)
                              : (bid >= c.ultimoPrecio + InpAtrDistancia * atr);
    if(lejos)
-      AbrirNivel(tipo, c.niveles + 1, InpModo == SEMIAUTOMATICO ? c.loteBase : 0.0);
+      AbrirNivel(tipo, c.niveles + 1, (InpModo == SEMIAUTOMATICO || InpRiesgoPct > 0.0) ? c.loteBase : 0.0);
   }
 
 //+------------------------------------------------------------------+
@@ -228,7 +364,10 @@ int OnInit()
      }
    if(InpRsiPeriodo < 2 || InpAtrPeriodo < 1 || InpAtrDistancia <= 0.0 || InpAtrSalida < 0.0
       || InpMult2 <= 0.0 || InpMult3 <= 0.0 || InpMult4 <= 0.0
-      || InpLotePor10k <= 0.0 || InpStopCesta <= 0.0 || InpStopCesta > 100.0)
+      || InpLotePor10k <= 0.0 || InpStopCesta <= 0.0 || InpStopCesta > 100.0
+      || InpNivelesMax < 1 || InpNivelesMax > 4 || InpStopAtr < 0.0
+      || InpPerdidaDiaria < 0.0 || InpPerdidaTotal < 0.0 || InpCapitalInicial < 0.0
+      || InpRiesgoPct < 0.0 || (InpModo == AUTOMATICO && InpRiesgoPct > 0.0 && InpStopAtr <= 0.0))
       return(INIT_PARAMETERS_INCORRECT);
 
    g_rsi = iRSI(_Symbol, InpTimeframe, InpRsiPeriodo, PRICE_CLOSE);
@@ -244,10 +383,17 @@ int OnInit()
      {
       g_ultimoIntento[i] = 0;
       g_cerrando[i] = false;
+      g_espera[i] = false;
      }
+   g_diaBloqueado = 0;
+   g_totalBloqueado = false;
+   if(MQLInfoInteger(MQL_TESTER) != 0)
+      GlobalVariablesDeleteAll("MRA_"); // cada backtest empieza de cero
    g_ultimaVela = iTime(_Symbol, InpTimeframe, 0); // espera a la siguiente vela
    if(InpModo == SEMIAUTOMATICO)
       Print("Modo semiautomatico: gestiona tus operaciones manuales en ", _Symbol);
+   else if(InpRiesgoPct > 0.0)
+      Print("Lote por riesgo: ", InpRiesgoPct, "% del balance por cesta");
    else
       Print("Lotes por nivel: ", LoteNivel(1), " / ", LoteNivel(2), " / ", LoteNivel(3), " / ", LoteNivel(4));
    return(INIT_SUCCEEDED);
@@ -265,20 +411,34 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
   {
+   // Primero los limites: no dependen de los indicadores.
+   const bool bloqueado = LimiteAlcanzado();
    // Indicadores de la ultima vela cerrada (indice 1).
    double rsi[1];
    double atr[1];
    if(CopyBuffer(g_rsi, 0, 1, 1, rsi) != 1 || CopyBuffer(g_atr, 0, 1, 1, atr) != 1 || atr[0] <= 0.0)
+     {
+      if(g_cerrando[0])
+         CerrarCesta(POSITION_TYPE_BUY);
+      if(g_cerrando[1])
+         CerrarCesta(POSITION_TYPE_SELL);
       return;
+     }
 
    const datetime vela = iTime(_Symbol, InpTimeframe, 0);
    const bool nueva = (vela != 0 && vela != g_ultimaVela);
    if(nueva)
+     {
       g_ultimaVela = vela;
+      if(rsi[0] > InpRsiCompra)
+         g_espera[0] = false;
+      if(rsi[0] < InpRsiVenta)
+         g_espera[1] = false;
+     }
 
    Gestionar(POSITION_TYPE_BUY,
-             InpModo == AUTOMATICO && nueva && InpDireccion != SOLO_VENTAS && rsi[0] <= InpRsiCompra, atr[0]);
+             InpModo == AUTOMATICO && nueva && InpDireccion != SOLO_VENTAS && rsi[0] <= InpRsiCompra, atr[0], bloqueado);
    Gestionar(POSITION_TYPE_SELL,
-             InpModo == AUTOMATICO && nueva && InpDireccion != SOLO_COMPRAS && rsi[0] >= InpRsiVenta, atr[0]);
+             InpModo == AUTOMATICO && nueva && InpDireccion != SOLO_COMPRAS && rsi[0] >= InpRsiVenta, atr[0], bloqueado);
   }
 //+------------------------------------------------------------------+
