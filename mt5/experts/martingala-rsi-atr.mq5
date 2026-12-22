@@ -5,7 +5,7 @@
 //| ALTO RIESGO: probar solo en Strategy Tester y en cuenta demo.     |
 //+------------------------------------------------------------------+
 #property copyright "Uso personal"
-#property version   "1.30"
+#property version   "1.40"
 
 #include <Trade/Trade.mqh>
 
@@ -47,6 +47,13 @@ input double          InpStopCesta   = 40.0;         // Stop de cesta, % del bal
 input int             InpNivelesMax  = 4;            // Niveles maximos, 1 a 4 [VIDEO: 4]
 input double          InpStopAtr     = 0.0;          // Stop a N ATR tras el ultimo nivel (0 = no) [MEJORA]
 input bool            InpEsperarTrasStop = false;    // Tras un stop, esperar a que el RSI salga de la zona [MEJORA]
+
+// Con trailing, el nivel 1 no usa InpAtrSalida: se deja correr. Si la cesta
+// llega al nivel 2 o mas, sale en el precio medio + InpAtrSalida como siempre.
+// El stop se coloca en el broker, asi que sigue activo aunque MT5 se cierre.
+input group "Trailing del nivel 1 [MEJORA]"
+input double          InpTrailActiva = 0.0;          // Activar con N ATR a favor (0 = no)
+input double          InpTrailDistancia = 1.0;       // Distancia del trailing en ATR
 
 // Se miden sobre la equity de TODA la cuenta, pero solo se cierran las
 // posiciones que gestiona este robot. Usa valores por debajo del limite real:
@@ -283,6 +290,36 @@ void CerrarCesta(const ENUM_POSITION_TYPE tipo)
   }
 
 //+------------------------------------------------------------------+
+//| Mueve el stop de la unica posicion de la cesta, solo a favor.     |
+//+------------------------------------------------------------------+
+void MoverTrailing(const ENUM_POSITION_TYPE tipo, const double entrada, const double atr)
+  {
+   const bool   compra = (tipo == POSITION_TYPE_BUY);
+   const double precio = SymbolInfoDouble(_Symbol, compra ? SYMBOL_BID : SYMBOL_ASK);
+   const double signo  = compra ? 1.0 : -1.0;
+   if((precio - entrada) * signo < InpTrailActiva * atr)
+      return;
+   const double minima = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+   double stop = precio - signo * MathMax(InpTrailDistancia * atr, minima);
+   const double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick > 0.0)
+      stop = MathRound(stop / tick) * tick;
+   stop = NormalizeDouble(stop, _Digits);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      const ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !EsPropia(tipo))
+         continue;
+      const double actual = PositionGetDouble(POSITION_SL);
+      // Pasos de 0,05 ATR para no saturar al broker.
+      if(actual > 0.0 && (stop - actual) * signo < 0.05 * atr)
+         continue;
+      if(!g_trade.PositionModify(ticket, stop, PositionGetDouble(POSITION_TP)))
+         Print("Error al mover el trailing, codigo ", g_trade.ResultRetcode());
+     }
+  }
+
+//+------------------------------------------------------------------+
 void AbrirNivel(const ENUM_POSITION_TYPE tipo, const int nivel, const double loteManual = 0.0)
   {
    const int lado = (int)tipo;
@@ -328,7 +365,8 @@ void Gestionar(const ENUM_POSITION_TYPE tipo, const bool senal, const double atr
                                      : ask >= c.ultimoPrecio + InpStopAtr * atr);
    const bool stop = lejosStop
                      || (c.flotante <= -AccountInfoDouble(ACCOUNT_BALANCE) * InpStopCesta / 100.0);
-   const bool objetivo = compra ? (bid >= c.precioMedio + InpAtrSalida * atr)
+   const bool trailing = (InpTrailActiva > 0.0 && c.niveles == 1);
+   const bool objetivo = trailing ? false : compra ? (bid >= c.precioMedio + InpAtrSalida * atr)
                                 : (ask <= c.precioMedio - InpAtrSalida * atr);
    // Un cierre a medias se termina aunque el precio cambie.
    if(g_cerrando[lado] || stop || objetivo)
@@ -343,6 +381,8 @@ void Gestionar(const ENUM_POSITION_TYPE tipo, const bool senal, const double atr
       return;
      }
 
+   if(trailing)
+      MoverTrailing(tipo, c.precioMedio, atr);
    if(bloqueado || c.niveles >= InpNivelesMax)
       return;
    // Si cerraste tu operacion original, no se amplia la cesta: solo se gestiona la salida.
@@ -367,6 +407,8 @@ int OnInit()
       || InpLotePor10k <= 0.0 || InpStopCesta <= 0.0 || InpStopCesta > 100.0
       || InpNivelesMax < 1 || InpNivelesMax > 4 || InpStopAtr < 0.0
       || InpPerdidaDiaria < 0.0 || InpPerdidaTotal < 0.0 || InpCapitalInicial < 0.0
+      || InpTrailActiva < 0.0
+      || (InpTrailActiva > 0.0 && (InpTrailDistancia <= 0.0 || InpTrailDistancia > InpTrailActiva))
       || InpRiesgoPct < 0.0 || (InpModo == AUTOMATICO && InpRiesgoPct > 0.0 && InpStopAtr <= 0.0))
       return(INIT_PARAMETERS_INCORRECT);
 
